@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HopPay — Routed payouts on Solana via MultiHopper</title>
+<meta name="description" content="HopPay: routed multi-hop payouts for agent treasuries & creators on Solana, powered by MultiHopper. Non-custodial, devnet-first.">
+<link rel="stylesheet" href="styles.css">
+<script type="importmap">
+{
+  "imports": {
+    "@solana/web3.js": "https://cdn.jsdelivr.net/npm/@solana/web3.js@1.99.0/+esm",
+    "bs58": "https://cdn.jsdelivr.net/npm/bs58@6.0.0/+esm"
+  }
+}
+</script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>HopPay</h1>
+    <p class="tagline">Routed payouts for agent treasuries &amp; creators — on Solana, via MultiHopper.</p>
+  </div>
+  <div class="env-switch">
+    <span id="env-badge" class="badge devnet">DEVNET — test only</span>
+    <button id="btn-env-devnet" class="btn small active" type="button">Devnet</button>
+    <button id="btn-env-mainnet" class="btn small" type="button">Mainnet</button>
+  </div>
+</header>
+
+<div id="demo-banner" class="banner demo" style="display:none">
+  <strong>DEMO MODE — simulated.</strong> No API calls, no wallet signing, no on-chain activity.
+  Everything shown is a walkthrough of the real flow. Turn it off and paste a real key to route for real.
+</div>
+<div id="mainnet-warning" class="banner warn" style="display:none">
+  <strong>MAINNET — real funds.</strong> You need a live <code>mh_live_</code> API key from the
+  MultiHopper production dashboard and production onboarding. Transfers move real assets.
+  Start on devnet first.
+</div>
+
+<main>
+  <section class="card" id="setup-card">
+    <h2>1 · Setup</h2>
+    <label>MultiHopper API key <span class="muted">(stored only in this browser's localStorage — never sent anywhere except api.multihopper.com)</span></label>
+    <div class="row">
+      <input id="api-key" type="password" placeholder="mh_test_… (devnet) or mh_live_… (mainnet)" autocomplete="off" spellcheck="false">
+      <button id="btn-save-key" class="btn" type="button">Save key</button>
+      <button id="btn-clear-key" class="btn danger" type="button">Clear</button>
+    </div>
+    <p class="muted">No key yet? <a href="https://devnet.multihopper.com" target="_blank" rel="noopener">Get devnet test keys ↗</a> (free, self-service dashboard) or
+    <a href="https://business.multihopper.com/developers" target="_blank" rel="noopener">read the developer page ↗</a>.
+    Status: <span id="api-key-status">no key — demo mode only</span></p>
+    <div class="row">
+      <button id="btn-connect" class="btn primary" type="button">Connect wallet (Phantom / Solflare)</button>
+      <button id="btn-demo" class="btn" type="button">Demo mode: OFF</button>
+    </div>
+    <p>Wallet: <code id="wallet-address">not connected</code> · Balance: <span id="wallet-balance">—</span>
+    <span class="muted">(set your wallet to Solana Devnet for test payouts; get free devnet SOL from the Solana faucet)</span></p>
+  </section>
+
+  <section class="card" id="builder-card">
+    <h2>2 · Build a routed payout</h2>
+    <div class="grid2">
+      <div>
+        <label>Token</label>
+        <select id="token-select">
+          <option value="SOL">SOL (native)</option>
+          <option value="USDC-devnet">USDC — Solana devnet</option>
+          <option value="USDC-mainnet">USDC — Solana mainnet</option>
+          <option value="custom">Custom SPL mint…</option>
+        </select>
+        <div id="custom-token" style="display:none">
+          <input id="custom-mint" placeholder="SPL mint address">
+          <input id="custom-decimals" type="number" min="0" max="18" value="6" placeholder="decimals">
+          <input id="custom-symbol" placeholder="Symbol (e.g. USDC)">
+        </div>
+      </div>
+      <div>
+        <label>Total amount (token units)</label>
+        <input id="total-amount" type="text" inputmode="decimal" placeholder="e.g. 1.5">
+      </div>
+      <div>
+        <label>Hops (3–10) — <span id="hops-value">5</span></label>
+        <input id="hops" type="range" min="3" max="10" value="5">
+      </div>
+      <div>
+        <label>Arrival in (minutes, 1–43,200)</label>
+        <input id="arrival-minutes" type="number" min="1" max="43200" value="5">
+      </div>
+    </div>
+    <label>Recipients — up to 20, shares must sum exactly to the total</label>
+    <table class="recipients">
+      <thead><tr><th>Wallet</th><th>Amount</th><th>Share</th><th></th></tr></thead>
+      <tbody id="recipients-body"></tbody>
+    </table>
+    <p id="recipients-sum" class="muted">Sum of shares: 0</p>
+    <div class="row">
+      <button id="btn-add-recipient" class="btn" type="button">+ Add recipient</button>
+      <button id="btn-split-evenly" class="btn" type="button">Split evenly</button>
+      <button id="btn-load-demo-payout" class="btn" type="button">Load demo payout</button>
+    </div>
+    <div class="grid2">
+      <div>
+        <label>Route mode</label>
+        <label class="radio"><input type="radio" name="route-mode" value="easy" checked> Easy — server picks the hops</label>
+        <label class="radio"><input type="radio" name="route-mode" value="custom"> Custom — pick hop-library bundles</label>
+        <p id="route-custom-note" class="muted">Custom hop-library routes are NOT available on devnet (MH_019). Easy mode only.</p>
+      </div>
+      <div>
+        <label>External ID (optional, for your own records)</label>
+        <input id="external-id" placeholder="e.g. payroll-2026-12-01">
+      </div>
+    </div>
+    <button id="btn-estimate" class="btn primary" type="button">Estimate fees</button>
+  </section>
+
+  <section class="card" id="estimate-panel" style="display:none">
+    <h2>3 · Fee estimate</h2>
+    <div id="estimate-body"></div>
+  </section>
+
+  <section class="card" id="quote-panel" style="display:none">
+    <h2>4 · Quote &amp; deploy</h2>
+    <div id="quote-body"></div>
+    <ol class="steps">
+      <li id="step-quote" class="step"><strong>Quote</strong> <span class="step-note"></span></li>
+      <li id="step-create" class="step"><strong>Create transfer</strong> <span class="step-note"></span></li>
+      <li id="step-prepare" class="step"><strong>Prepare</strong> — fetch the unsigned transaction bundle <span class="step-note"></span></li>
+      <li id="step-funding" class="step"><strong>Keeper funding</strong> — sign + broadcast FIRST <span class="step-note"></span></li>
+      <li id="step-confirm1" class="step"><strong>Confirm #1</strong> — record keeper funding <span class="step-note"></span></li>
+      <li id="step-route" class="step"><strong>Route init</strong> — sign + broadcast <span class="step-note"></span></li>
+      <li id="step-orchestrator" class="step"><strong>Orchestrator init</strong> <span class="step-note"></span></li>
+      <li id="step-session" class="step"><strong>Session init</strong> <span class="step-note"></span></li>
+      <li id="step-dispersion" class="step"><strong>Dispersion init</strong> (multi-destination only) <span class="step-note"></span></li>
+      <li id="step-confirm2" class="step"><strong>Confirm #2</strong> — keeper takes over <span class="step-note"></span></li>
+    </ol>
+    <div id="error-box" class="error" style="display:none"></div>
+  </section>
+
+  <section class="card" id="tracking-panel" style="display:none">
+    <h2>5 · Tracking</h2>
+    <p class="muted">Status polls every 10 seconds while the transfer is active.</p>
+    <div id="tracking-body"><p class="muted">No transfer tracked yet.</p></div>
+  </section>
+
+  <section class="card">
+    <h2>History &amp; usage</h2>
+    <div class="row">
+      <button id="btn-history" class="btn" type="button">Refresh transfers</button>
+      <button id="btn-usage" class="btn" type="button">Refresh usage / revenue share</button>
+    </div>
+    <div id="history-body"><p class="muted">Transfers for this API key will appear here.</p></div>
+    <div id="usage-body"></div>
+  </section>
+
+  <section class="card">
+    <h2>How it works</h2>
+    <p>HopPay is a thin, non-custodial front end for the MultiHopper REST API. You define a payout
+    (token, amount, up to 20 recipients, hop count, arrival time); MultiHopper quotes the fee
+    (0.50% percent fee, split 50/50 with the integrator, plus a per-hop flat fee), prepares the
+    unsigned Solana transactions, and your wallet signs and broadcasts them in a strict order.
+    After that the keeper network executes the hops and pays each destination. Original tokens sit
+    in a program-controlled vault while Token-2022 wrapper tokens flow through the route; TRM Labs
+    screening runs on mainnet after deployment (0.002 SOL per screened wallet, non-refundable).</p>
+    <p class="muted">MultiHopper is in beta and pre-audit. This app is a demo-grade integration:
+    test on devnet first, verify every transaction your wallet asks you to sign, and never paste
+    a seed phrase or private key anywhere — HopPay never asks for one.</p>
+    <p>Docs:
+      <a href="https://dev-docs.multihopper.com/quickstart" target="_blank" rel="noopener">Quickstart ↗</a> ·
+      <a href="https://dev-docs.multihopper.com/api-reference" target="_blank" rel="noopener">API reference ↗</a> ·
+      <a href="https://business.multihopper.com/developers" target="_blank" rel="noopener">Developers ↗</a> ·
+      <a href="https://github.com/Skymavis7/hoppay" target="_blank" rel="noopener">Source (MIT) ↗</a>
+    </p>
+    <details>
+      <summary>Debug log — every API call (keys redacted)</summary>
+      <div id="debug-log" class="debug-log"></div>
+    </details>
+  </section>
+</main>
+
+<footer>
+  <p class="muted">HopPay v0.1.0 — built for the Superteam Earn MultiHopper Build &amp; Route Challenge.
+  Not affiliated with MultiHopper or Superteam. Use at your own risk; devnet first.</p>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

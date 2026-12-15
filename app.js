@@ -23,6 +23,9 @@ import {
   tokensToRaw, rawToTokens, SOL_MINT, DEVNET_USDC_MINT, MAINNET_USDC_MINT,
   SOL_RENT_EXEMPT_MIN, uuid,
 } from './fees.js';
+import {
+  CoinGeckoClient, formatUsd, formatPrice, formatChange24h, usdValue,
+} from './coingecko.js';
 
 const $ = (id) => document.getElementById(id);
 const TOKEN_PROGRAM_ID = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
@@ -34,6 +37,12 @@ const state = {
   wallet: null, // { provider, publicKey: PublicKey }
   connection: null,
   client: null,
+  cgKey: localStorage.getItem('hoppay_cg_key') || '',
+  cg: null, // CoinGeckoClient
+  cgPrices: {}, // { solana: {priceUsd, change24h}, 'usd-coin': {...} }
+  cgPicked: null, // long-tail token picked from CoinGecko {id,symbol,name,mint,decimals,priceUsd}
+  cgCustomPrice: null, // { mint, priceUsd } for a manually entered mint
+  cgListById: {}, // last rendered picker rows, by coin id
   quote: null, // transfer object from create
   prepared: null,
   transferId: null,
@@ -167,6 +176,182 @@ async function tokenBalance(mint, decimals) {
   return { raw: total, ui: rawToTokens(total, decimals) };
 }
 
+
+// ---------------------------------------------------------------- CoinGecko market data
+// Live prices from CoinGecko power the quote screen: SOL price, the USD
+// value of the payout, and the long-tail Solana token picker. No key is
+// required (public API); an optional Analyst/Demo key lives only in this
+// browser's localStorage and is sent only to CoinGecko. Prices are live
+// even in Demo mode (the payout is simulated, the market data is real);
+// a CoinGecko outage never blocks the payout flow.
+function cgClient() {
+  if (!state.cg) state.cg = new CoinGeckoClient({ apiKey: state.cgKey, cacheTtlMs: 55000 });
+  return state.cg;
+}
+
+function cgKeyStatus() {
+  $('cg-key-status').textContent = state.cgKey
+    ? `key set — ${cgClient().sourceLabel}`
+    : 'no key — public CoinGecko API';
+}
+
+async function refreshCoinGecko() {
+  try {
+    const prices = await cgClient().prices(['solana', 'usd-coin']);
+    state.cgPrices = prices;
+    const sol = prices.solana;
+    if (sol) {
+      $('cg-sol-price').textContent = formatPrice(sol.priceUsd);
+      const chg = $('cg-sol-change');
+      chg.textContent = formatChange24h(sol.change24h);
+      chg.className = sol.change24h == null ? 'muted' : (sol.change24h >= 0 ? 'pos' : 'neg');
+    }
+    $('cg-updated').textContent =
+      `Updated ${new Date().toLocaleTimeString()} · ${cgClient().sourceLabel} · auto-refreshes every 60s`;
+    cgKeyStatus();
+    log('info', `CoinGecko: SOL ${sol ? formatPrice(sol.priceUsd) : '—'} (${cgClient().sourceLabel})`);
+  } catch (e) {
+    $('cg-updated').textContent = `CoinGecko unavailable right now: ${e.message} Prices will retry automatically; payouts are unaffected.`;
+    log('warn', `CoinGecko price fetch failed: ${e.message}`);
+  }
+  updatePayoutUsd();
+}
+
+function renderCgTokenList(rows, heading) {
+  state.cgListById = {};
+  if (!rows.length) {
+    $('cg-token-list').innerHTML = '<p class="muted">No tokens returned by CoinGecko for that search.</p>';
+    return;
+  }
+  for (const r of rows) state.cgListById[r.id] = r;
+  $('cg-token-list').innerHTML =
+    (heading ? `<p class="muted">${escapeHtml(heading)}</p>` : '') +
+    rows.map((r) => `<button class="token-row" type="button" data-cg-id="${escapeHtml(r.id)}">
+      <span><span class="t-name">${escapeHtml(r.symbol)}</span> ${escapeHtml(r.name)}
+      <span class="t-meta">${r.rank ? `#${r.rank}` : ''}</span></span>
+      <span class="t-price">${r.priceUsd != null ? formatPrice(r.priceUsd) : 'price on pick'}
+      ${r.change24h != null ? `<span class="${r.change24h >= 0 ? 'pos' : 'neg'}">${escapeHtml(formatChange24h(r.change24h))}</span>` : ''}</span>
+    </button>`).join('');
+  for (const b of document.querySelectorAll('[data-cg-id]')) {
+    b.onclick = () => pickCgToken(b.dataset.cgId);
+  }
+}
+
+async function loadLongTail() {
+  try {
+    const rows = await cgClient().solanaLongTail({ perPage: 50, page: 2 });
+    renderCgTokenList(rows, 'Long-tail Solana tokens (CoinGecko solana-ecosystem, beyond the large caps) — click to pay out in one:');
+    log('info', `CoinGecko long-tail list loaded: ${rows.length} Solana tokens`);
+  } catch (e) {
+    $('cg-token-list').innerHTML = `<p class="muted">CoinGecko token list unavailable: ${escapeHtml(e.message)}</p>`;
+    log('warn', `CoinGecko long-tail fetch failed: ${e.message}`);
+  }
+}
+
+async function searchCgTokens() {
+  const q = $('cg-search').value.trim();
+  if (!q) { await loadLongTail(); return; }
+  try {
+    const rows = await cgClient().search(q);
+    renderCgTokenList(rows.slice(0, 25), `CoinGecko search results for "${q}" — click to resolve its Solana mint:`);
+  } catch (e) {
+    $('cg-token-list').innerHTML = `<p class="muted">CoinGecko search failed: ${escapeHtml(e.message)}</p>`;
+    log('warn', `CoinGecko search failed: ${e.message}`);
+  }
+}
+
+async function pickCgToken(id) {
+  const known = state.cgListById[id] || {};
+  $('cg-picked').textContent = `Resolving ${known.symbol || id} on Solana via CoinGecko…`;
+  try {
+    const platform = await cgClient().coinSolanaPlatform(id);
+    if (!platform || !platform.mint) {
+      $('cg-picked').textContent = `${known.name || id} has no Solana mint on CoinGecko, so it cannot be a payout token here. Pick a Solana token from the long-tail list.`;
+      log('warn', `CoinGecko: ${id} has no Solana platform`);
+      return;
+    }
+    let priceUsd = typeof known.priceUsd === 'number' ? known.priceUsd : null;
+    if (priceUsd == null) {
+      try { priceUsd = (await cgClient().tokenPriceByMint(platform.mint))?.priceUsd ?? null; } catch { /* price optional */ }
+    }
+    state.cgPicked = { ...platform, priceUsd };
+    $('token-select').value = 'custom';
+    $('custom-token').style.display = 'block';
+    $('custom-mint').value = platform.mint;
+    if (platform.decimals != null) $('custom-decimals').value = platform.decimals;
+    $('custom-symbol').value = platform.symbol;
+    $('cg-picked').textContent =
+      `Picked ${platform.symbol} (${platform.name}) — mint ${platform.mint}, decimals ${platform.decimals ?? '?'}` +
+      `${priceUsd != null ? `, CoinGecko price ${formatPrice(priceUsd)}` : ''}. Payout token set in the builder below.` +
+      (state.env === 'devnet' ? ' This is a mainnet mint: on devnet it is pricing/demo only — switch to Mainnet to pay out in it for real.' : '');
+    log('info', `CoinGecko token picked: ${platform.symbol} mint ${platform.mint} decimals ${platform.decimals} price ${priceUsd}`);
+    updatePayoutUsd();
+  } catch (e) {
+    $('cg-picked').textContent = `Could not resolve that token via CoinGecko: ${e.message}`;
+    log('warn', `CoinGecko pick failed for ${id}: ${e.message}`);
+  }
+}
+
+/** Current CoinGecko USD price for the builder/form token, or null. */
+function currentTokenPrice(form) {
+  let mint, symbol;
+  if (form) { mint = form.tokenMint; symbol = form.tokenSymbol; }
+  else {
+    const t = $('token-select').value;
+    if (t === 'SOL') { mint = SOL_MINT; symbol = 'SOL'; }
+    else if (t.startsWith('USDC')) { mint = MAINNET_USDC_MINT; symbol = 'USDC'; }
+    else { mint = $('custom-mint').value.trim(); symbol = $('custom-symbol').value.trim() || 'TOKEN'; }
+  }
+  if (mint === SOL_MINT || symbol === 'SOL') {
+    const p = state.cgPrices.solana?.priceUsd;
+    return typeof p === 'number' ? { priceUsd: p, symbol: 'SOL' } : null;
+  }
+  if (symbol === 'USDC') {
+    const p = state.cgPrices['usd-coin']?.priceUsd;
+    return typeof p === 'number' ? { priceUsd: p, symbol: 'USDC' } : null;
+  }
+  if (state.cgPicked && mint === state.cgPicked.mint && typeof state.cgPicked.priceUsd === 'number') {
+    return { priceUsd: state.cgPicked.priceUsd, symbol: state.cgPicked.symbol };
+  }
+  if (state.cgCustomPrice && mint === state.cgCustomPrice.mint) {
+    return { priceUsd: state.cgCustomPrice.priceUsd, symbol };
+  }
+  return null;
+}
+
+function updatePayoutUsd() {
+  const el = $('payout-usd');
+  if (!el) return;
+  const price = currentTokenPrice();
+  const amount = $('total-amount').value.trim();
+  if (!price) {
+    el.textContent = 'USD value (CoinGecko): price unavailable for this token yet — pick it from the CoinGecko list above.';
+    return;
+  }
+  const value = usdValue(amount, price.priceUsd);
+  el.textContent = value != null && amount
+    ? `USD value (CoinGecko): ≈ ${formatUsd(value)}  (${amount} ${price.symbol} × ${formatPrice(price.priceUsd)})`
+    : `USD value (CoinGecko): 1 ${price.symbol} = ${formatPrice(price.priceUsd)} — enter an amount`;
+}
+
+async function priceCustomMint() {
+  const mint = $('custom-mint').value.trim();
+  if (!isPlausibleMint(mint)) return;
+  if (state.cgPicked && mint === state.cgPicked.mint) { updatePayoutUsd(); return; }
+  try {
+    const row = await cgClient().tokenPriceByMint(mint);
+    if (row) {
+      state.cgCustomPrice = { mint, priceUsd: row.priceUsd };
+      log('info', `CoinGecko price for custom mint ${mint.slice(0, 8)}…: ${formatPrice(row.priceUsd)}`);
+    }
+  } catch (e) {
+    log('warn', `CoinGecko custom-mint price failed: ${e.message}`);
+  }
+  updatePayoutUsd();
+}
+
+function isPlausibleMint(s) { return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s || ''); }
+
 // ---------------------------------------------------------------- recipients editor
 function readRecipients() {
   const rows = [...document.querySelectorAll('#recipients-body tr')];
@@ -220,6 +405,7 @@ function updateShares() {
   const sum = readRecipients().reduce((a, r) => a + (parseFloat(r.amount) || 0), 0);
   $('recipients-sum').textContent = `Sum of shares: ${sum} (total: ${total || 0})`;
   $('recipients-sum').style.color = Math.abs(sum - total) < 1e-9 ? 'var(--ok)' : 'var(--warn)';
+  updatePayoutUsd();
 }
 
 // ---------------------------------------------------------------- estimate + create
@@ -261,13 +447,22 @@ function renderEstimate(form, local, api) {
     rows.push(['Total flat fee', `${api.totalFlatFeeLamports ?? '—'} lamports`]);
     rows.push(['Recipient receives', `${rawToTokens(api.recipientReceivesRaw ?? '0', form.tokenDecimals)} ${form.tokenSymbol}`]);
     rows.push(['SOL needed up front', api.sol ? `${lamportsToSol(api.sol.requiredSolUpFrontLamports ?? 0)} SOL` : '—']);
-    rows.push(['USD equivalent', api.usdEquivalent != null ? `$${api.usdEquivalent}` : '—']);
+    if (!state.demoMode) rows.push(['USD equivalent (MultiHopper)', api.usdEquivalent != null ? `$${api.usdEquivalent}` : '—']);
     if (api.sol?.breakdown) rows.push(['Fee breakdown (lamports)', JSON.stringify(api.sol.breakdown)]);
   } else if (local) {
     rows.push(['Percent fee (local estimate)', `50 bps ≈ ${rawToTokens(local.percentFeeRaw, form.tokenDecimals)} ${form.tokenSymbol}`]);
     rows.push(['Integrator share (0.25%)', `${rawToTokens(local.integratorShareRaw, form.tokenDecimals)} ${form.tokenSymbol}`]);
     rows.push(['Recipient receives (local estimate)', `${rawToTokens(local.recipientReceivesRaw, form.tokenDecimals)} ${form.tokenSymbol}`]);
     rows.push(['Note', 'Local estimate only — flat per-hop fee is set by the API quote. Add your API key for an exact quote.']);
+  }
+  const cgPrice = currentTokenPrice(form);
+  if (cgPrice) {
+    rows.push(['Payout value (CoinGecko)', `≈ ${formatUsd(usdValue(form.amountTokens, cgPrice.priceUsd))} (${form.amountTokens} ${form.tokenSymbol} × ${formatPrice(cgPrice.priceUsd)})`]);
+    const receivesRaw = api?.recipientReceivesRaw ?? local?.recipientReceivesRaw;
+    if (receivesRaw != null) {
+      const receivesTokens = rawToTokens(receivesRaw, form.tokenDecimals);
+      rows.push(['Recipients receive (CoinGecko)', `≈ ${formatUsd(usdValue(receivesTokens, cgPrice.priceUsd))} (${receivesTokens} ${form.tokenSymbol} after fees)`]);
+    }
   }
   rows.push(['Hops', String(form.hops)]);
   rows.push(['Arrival', `${form.arrivalSeconds / 60} minutes from now`]);
@@ -311,6 +506,7 @@ function renderQuote(t, form) {
     <tr><th>Transfer ID</th><td>${t.id} (${escapeHtml(t.supportBundleId || '')})</td></tr>
     <tr><th>Status</th><td>${escapeHtml(t.status)}</td></tr>
     <tr><th>Amount</th><td>${rawToTokens(t.amountRaw, form.tokenDecimals)} ${form.tokenSymbol}</td></tr>
+    ${(() => { const p = currentTokenPrice(form); return p ? `<tr><th>Payout value (CoinGecko)</th><td>≈ ${formatUsd(usdValue(rawToTokens(t.amountRaw, form.tokenDecimals), p.priceUsd))} at quote time (1 ${form.tokenSymbol} = ${formatPrice(p.priceUsd)})</td></tr>` : ''; })()}
     <tr><th>Recipient receives</th><td>${rawToTokens(t.recipientReceivesRaw, form.tokenDecimals)} ${form.tokenSymbol}</td></tr>
     <tr><th>Percent fee</th><td>${t.percentFeeBps} bps (${rawToTokens(t.percentFeeRaw, form.tokenDecimals)} ${form.tokenSymbol})</td></tr>
     <tr><th>Flat fee</th><td>${t.totalFlatFeeLamports} lamports (${t.flatFeeLamportsPerHop}/hop × ${t.hops})</td></tr>
@@ -637,6 +833,7 @@ function init() {
   $('token-select').onchange = () => {
     const v = $('token-select').value;
     $('custom-token').style.display = v === 'custom' ? 'block' : 'none';
+    updatePayoutUsd();
   };
   $('btn-add-recipient').onclick = () => addRecipientRow();
   $('btn-split-evenly').onclick = () => {
@@ -655,18 +852,49 @@ function init() {
     $('recipients-body').innerHTML = '';
     addRecipientRow('DYw8jCTfwHNRJhhmFcbXvVDTqWMEVFBX6ZKUmG5CNSKK', '0.3');
     addRecipientRow('B1aLxPxaQpCZ7mR8k2fV9dWz6YqN4sTgH3jK8mE5pQr', '0.2');
+    $('custom-token').style.display = 'none';
     updateShares();
     log('info', 'Demo payout loaded (sample wallets — replace with real recipients).');
   };
   $('total-amount').oninput = updateShares;
   $('hops').oninput = () => { $('hops-value').textContent = $('hops').value; };
   $('btn-estimate').onclick = onEstimate;
+  if (state.cgKey) $('cg-api-key').value = state.cgKey;
+  cgKeyStatus();
+  $('btn-cg-save-key').onclick = async () => {
+    state.cgKey = $('cg-api-key').value.trim();
+    if (state.cgKey) localStorage.setItem('hoppay_cg_key', state.cgKey);
+    else localStorage.removeItem('hoppay_cg_key');
+    state.cg = null; // new client picks up the key + endpoint fallback
+    cgKeyStatus();
+    log('info', state.cgKey ? 'CoinGecko key saved to this browser only (localStorage).' : 'CoinGecko key cleared — public API.');
+    await refreshCoinGecko();
+    await loadLongTail();
+  };
+  $('btn-cg-clear-key').onclick = async () => {
+    state.cgKey = '';
+    localStorage.removeItem('hoppay_cg_key');
+    $('cg-api-key').value = '';
+    state.cg = null;
+    cgKeyStatus();
+    await refreshCoinGecko();
+  };
+  $('btn-cg-refresh').onclick = async () => { state.cg?.cache.clear(); await refreshCoinGecko(); };
+  $('btn-cg-longtail').onclick = loadLongTail;
+  $('btn-cg-search').onclick = searchCgTokens;
+  $('cg-search').onkeydown = (e) => { if (e.key === 'Enter') searchCgTokens(); };
+  $('custom-mint').onchange = priceCustomMint;
+  $('custom-symbol').oninput = updatePayoutUsd;
   $('btn-history').onclick = onRefreshHistory;
   $('btn-usage').onclick = onRefreshUsage;
   addRecipientRow();
   addRecipientRow();
   updateShares();
   log('info', 'HopPay loaded. Devnet by default — paste an mh_test_ key or switch on Demo mode.');
+  // CoinGecko prices + long-tail list load automatically (public API, no
+  // key needed); sequential to stay friendly with the public rate limit.
+  refreshCoinGecko().then(() => loadLongTail());
+  setInterval(refreshCoinGecko, 60000);
 }
 
 document.addEventListener('DOMContentLoaded', init);

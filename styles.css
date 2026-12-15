@@ -90,3 +90,22 @@ table.recipients input { padding: 7px 8px; }
 .log-kind.info { color: var(--accent); }
 .log-line pre { background: #0d1117; padding: 8px; border-radius: 6px; overflow: auto; font-size: 0.8rem; }
 details summary { cursor: pointer; font-weight: 600; }
+/* CoinGecko market-data panel */
+.cg-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.price-big { font-size: 1.8rem; font-weight: 700; line-height: 1.2; }
+.price-big .muted { font-size: 0.95rem; font-weight: 400; }
+.pos { color: var(--ok); }
+.neg { color: var(--danger); }
+.token-list { max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }
+.token-list p { padding: 10px 12px; margin: 0; }
+.token-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  width: 100%; text-align: left; background: transparent; color: var(--text);
+  border: 0; border-bottom: 1px solid var(--border); padding: 9px 12px; cursor: pointer; font-size: 0.95rem;
+}
+.token-row:last-child { border-bottom: 0; }
+.token-row:hover { background: #21262d; }
+.token-row .t-name { font-weight: 600; }
+.token-row .t-meta { color: var(--muted); font-size: 0.85em; }
+.token-row .t-price { text-align: right; white-space: nowrap; }
+#payout-usd { margin: 6px 0 0; }

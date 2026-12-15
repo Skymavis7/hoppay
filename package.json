@@ -1,12 +1,12 @@
 {
   "name": "hoppay",
-  "version": "0.1.0",
-  "description": "HopPay — routed payouts for agent treasuries & creators on Solana, powered by MultiHopper",
+  "version": "0.2.0",
+  "description": "HopPay \u2014 routed payouts for agent treasuries & creators on Solana, powered by MultiHopper, priced live by CoinGecko",
   "type": "module",
   "private": true,
   "license": "MIT",
   "scripts": {
-    "test": "node --test tests/fees.test.mjs tests/api-client.test.mjs tests/signing.test.mjs",
+    "test": "node --test tests/fees.test.mjs tests/api-client.test.mjs tests/signing.test.mjs tests/coingecko.test.mjs",
     "serve": "python3 -m http.server 4173"
   },
   "devDependencies": {

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HopPay — Routed payouts on Solana via MultiHopper</title>
-<meta name="description" content="HopPay: routed multi-hop payouts for agent treasuries & creators on Solana, powered by MultiHopper. Non-custodial, devnet-first.">
+<title>HopPay — Routed payouts on Solana via MultiHopper, priced by CoinGecko</title>
+<meta name="description" content="HopPay: routed multi-hop payouts for agent treasuries & creators on Solana, powered by MultiHopper, with live CoinGecko prices and a long-tail Solana token picker. Non-custodial, devnet-first.">
 <link rel="stylesheet" href="styles.css">
 <script type="importmap">
 {
@@ -19,7 +19,7 @@
 <header class="top">
   <div>
     <h1>HopPay</h1>
-    <p class="tagline">Routed payouts for agent treasuries &amp; creators — on Solana, via MultiHopper.</p>
+    <p class="tagline">Routed payouts for agent treasuries &amp; creators — on Solana, via MultiHopper, priced live by CoinGecko.</p>
   </div>
   <div class="env-switch">
     <span id="env-badge" class="badge devnet">DEVNET — test only</span>
@@ -58,8 +58,38 @@
     <span class="muted">(set your wallet to Solana Devnet for test payouts; get free devnet SOL from the Solana faucet)</span></p>
   </section>
 
+  <section class="card" id="coingecko-card">
+    <h2>2 · Market data — CoinGecko</h2>
+    <div class="cg-head">
+      <div>
+        <div class="muted">SOL / USD (live)</div>
+        <div class="price-big"><span id="cg-sol-price">…</span> <span id="cg-sol-change" class="muted"></span></div>
+        <div class="muted" id="cg-updated">Fetching CoinGecko prices…</div>
+      </div>
+      <button id="btn-cg-refresh" class="btn" type="button">Refresh prices</button>
+    </div>
+    <p class="muted">Every payout below shows its USD value at quote time from CoinGecko market data,
+    so recipients see what they will actually receive. Works with no key (public API, rate-limited);
+    paste an Analyst or Demo key for higher limits.</p>
+    <label>CoinGecko API key <span class="muted">(optional — stored only in this browser's localStorage, sent only to CoinGecko)</span></label>
+    <div class="row">
+      <input id="cg-api-key" type="password" placeholder="CG-… (Analyst or Demo key)" autocomplete="off" spellcheck="false">
+      <button id="btn-cg-save-key" class="btn" type="button">Save key</button>
+      <button id="btn-cg-clear-key" class="btn danger" type="button">Clear</button>
+    </div>
+    <p class="muted">Status: <span id="cg-key-status">no key — public CoinGecko API</span></p>
+    <label>Long-tail Solana token picker <span class="muted">(CoinGecko <code>solana-ecosystem</code> market data, beyond the large caps — click a token to pay out in it)</span></label>
+    <div class="row">
+      <input id="cg-search" type="text" placeholder="Search any token, e.g. popcat, jupiter, bonk" autocomplete="off" spellcheck="false">
+      <button id="btn-cg-search" class="btn" type="button">Search CoinGecko</button>
+      <button id="btn-cg-longtail" class="btn" type="button">Long-tail list</button>
+    </div>
+    <div id="cg-token-list" class="token-list"><p class="muted">Loading long-tail Solana tokens from CoinGecko…</p></div>
+    <p id="cg-picked" class="muted"></p>
+  </section>
+
   <section class="card" id="builder-card">
-    <h2>2 · Build a routed payout</h2>
+    <h2>3 · Build a routed payout</h2>
     <div class="grid2">
       <div>
         <label>Token</label>
@@ -78,6 +108,7 @@
       <div>
         <label>Total amount (token units)</label>
         <input id="total-amount" type="text" inputmode="decimal" placeholder="e.g. 1.5">
+        <p id="payout-usd" class="muted">USD value (CoinGecko): —</p>
       </div>
       <div>
         <label>Hops (3–10) — <span id="hops-value">5</span></label>
@@ -115,12 +146,12 @@
   </section>
 
   <section class="card" id="estimate-panel" style="display:none">
-    <h2>3 · Fee estimate</h2>
+    <h2>4 · Fee estimate</h2>
     <div id="estimate-body"></div>
   </section>
 
   <section class="card" id="quote-panel" style="display:none">
-    <h2>4 · Quote &amp; deploy</h2>
+    <h2>5 · Quote &amp; deploy</h2>
     <div id="quote-body"></div>
     <ol class="steps">
       <li id="step-quote" class="step"><strong>Quote</strong> <span class="step-note"></span></li>
@@ -138,7 +169,7 @@
   </section>
 
   <section class="card" id="tracking-panel" style="display:none">
-    <h2>5 · Tracking</h2>
+    <h2>6 · Tracking</h2>
     <p class="muted">Status polls every 10 seconds while the transfer is active.</p>
     <div id="tracking-body"><p class="muted">No transfer tracked yet.</p></div>
   </section>
@@ -162,6 +193,14 @@
     After that the keeper network executes the hops and pays each destination. Original tokens sit
     in a program-controlled vault while Token-2022 wrapper tokens flow through the route; TRM Labs
     screening runs on mainnet after deployment (0.002 SOL per screened wallet, non-refundable).</p>
+    <p><strong>CoinGecko market data.</strong> Live SOL and long-tail Solana token prices from the
+    CoinGecko API power the quote screen: the builder shows the payout's USD value as you type, the
+    fee estimate and quote restate it at quote time, and the token picker surfaces long-tail
+    <code>solana-ecosystem</code> tokens (plus full CoinGecko search) so a treasury can pay in the
+    token it holds — mint and decimals are resolved from CoinGecko and filled in for you. No key is
+    required (public API); an optional Analyst/Demo key is stored only in your browser and sent only
+    to CoinGecko. Long-tail mints are mainnet mints: on devnet use the picker for pricing and demo,
+    switch to Mainnet to pay out in them for real.</p>
     <p class="muted">MultiHopper is in beta and pre-audit. This app is a demo-grade integration:
     test on devnet first, verify every transaction your wallet asks you to sign, and never paste
     a seed phrase or private key anywhere — HopPay never asks for one.</p>
@@ -169,6 +208,7 @@
       <a href="https://dev-docs.multihopper.com/quickstart" target="_blank" rel="noopener">Quickstart ↗</a> ·
       <a href="https://dev-docs.multihopper.com/api-reference" target="_blank" rel="noopener">API reference ↗</a> ·
       <a href="https://business.multihopper.com/developers" target="_blank" rel="noopener">Developers ↗</a> ·
+      <a href="https://docs.coingecko.com" target="_blank" rel="noopener">CoinGecko API docs ↗</a> ·
       <a href="https://github.com/Skymavis7/hoppay" target="_blank" rel="noopener">Source (MIT) ↗</a>
     </p>
     <details>
@@ -179,8 +219,9 @@
 </main>
 
 <footer>
-  <p class="muted">HopPay v0.1.0 — built for the Superteam Earn MultiHopper Build &amp; Route Challenge.
-  Not affiliated with MultiHopper or Superteam. Use at your own risk; devnet first.</p>
+  <p class="muted">HopPay v0.2.0 — built for the Superteam Earn MultiHopper Build &amp; Route Challenge
+  and the Long Tail CoinGecko × Superteam hackathon.
+  Not affiliated with MultiHopper, CoinGecko, or Superteam. Use at your own risk; devnet first.</p>
 </footer>
 
 <script type="module" src="app.js"></script>
